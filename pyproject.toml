@@ -1,0 +1,25 @@
+[project]
+name = "rl-final"
+version = "0.1.0"
+description = "PPO student + bandit teacher for maze curricula"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "torch",
+    "gymnasium",
+    "pandas",
+    "matplotlib",
+    "pytest",
+    "tyro",
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["common", "student", "teacher"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
