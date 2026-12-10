@@ -19,6 +19,8 @@ Read it before changing anything.
   folder (`tests/test_student_*.py` or `tests/test_teacher_*.py`).
 
 ## Rules
+- Never commit yourself. The user makes every commit. When work is ready, say so and
+  suggest a commit message instead.
 - Never change an interface, constant or CSV column without updating
   `docs/shared-spec.md` in the same commit.
 - Keep the code simple and readable: numpy plus PyTorch, and no extra frameworks
