@@ -139,13 +139,16 @@ The teachers are uniform random, EXP3 and D-LinUCB (discounted LinUCB). The stud
 ## 14. Folder layout
 `common/` (constants, interfaces, context, CSV logger) · `student/` (maze, environment, PPO, evaluation) · `teacher/` (teachers, fake student, registry) · `run.py` (connects them, takes `--teacher`, `--seed`, `--student`, `--total-steps`, `--teacher-reward`) · `results/` · `plots/` · `docs/` · `tests/`
 
-15. Clarifications (added during repository setup)
-batch_success:
-The success rate over episodes that finished during this update and were started on the chosen arm. This includes episodes on that arm that began in an earlier update.
-Timeouts count as failures.
-If no such episode finished, batch_success is NaN. run.py then skips both teacher.update and the EMA update for that step, and logs NaN.
-Also log n_finished, the number of counted episodes.
-Known bias: on 15×15 mazes, the episodes that finish within one 128-step rollout are disproportionately quick successes, so batch_success on hard arms is biased upward early in training. Document this in the report rather than hiding it.
-ctx_0..ctx_8 in the CSV: the context the teacher saw, meaning the one passed to choose() and update() on that row.
-Eval timing: at updates 100, 200, … and also at the final update.
-Teacher-reward ablation: run.py takes --teacher-reward {progress,success}, with progress as the default. Ablation runs write to results/{teacher}-success_seed{s}.csv.
+## 15. Clarifications (added during repository setup)
+**batch_success:**
+- The success rate over episodes that finished during this update and were started on the chosen arm. This includes episodes on that arm that began in an earlier update.
+- Timeouts count as failures.
+- If no such episode finished, batch_success is NaN. run.py then skips both teacher.update and the EMA update for that step, and logs NaN.
+- Also log n_finished, the number of counted episodes.
+- **Known bias:** on 15×15 mazes, the episodes that finish within one 128-step rollout are disproportionately quick successes, so batch_success on hard arms is biased upward early in training. Document this in the report rather than hiding it.
+
+**ctx_0..ctx_8 in the CSV:** the context the teacher saw, meaning the one passed to `choose()` and `update()` on that row.
+
+**Eval timing:** at updates 100, 200, … and also at the final update.
+
+**Teacher-reward ablation:** run.py takes `--teacher-reward {progress,success}`, with `progress` as the default. Ablation runs write to `results/{teacher}-success_seed{s}.csv`.
