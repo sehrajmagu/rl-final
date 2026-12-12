@@ -20,6 +20,72 @@ or "none, kept as a finding"
 
 ## Entries
 
+### 2026-12-12: Most updates give no batch_success: the chosen arm often isn't what gets played
+**Who:** Person A (affects Person B and spec §7/§15; needs a joint decision on `main`)
+**Run config:** `python run.py --teacher uniform --student ppo --seed 0 --total-steps 20000`, and
+`python -m student.sanity_train --arms 0 1 2 3 4 5 6 7 8 --total-steps 153600` (150 updates, uniform arms),
+commit c3ef1e0 + uncommitted milestone 2.
+**Expected:** most updates finish some episodes on the chosen arm, giving the teacher a reward.
+**What happened:** in the run.py check, 18 of 20 updates had n_finished = 0 (batch_success NaN, no
+teacher update). Over 150 uniform updates, 70% were NaN, with no downward trend (0.70 / 0.64 / 0.80 per
+50-update block). By chosen arm: 0.33 (arm 0) ... 0.94 / 0.90 (arms 7 / 8).
+**Diagnostics:** mean n_finished (chosen arm) 1.49 vs n_finished_other 2.14 per update: more finished
+episodes come from *earlier* choices than from the current one. In the run.py check, update 1 picked
+arm 7 and all 8 envs stayed in arm-7 episodes until update 8.
+**Explanation:** (sure) spec §7 lets running episodes finish. An untrained policy runs a 15x15 episode for
+up to 900 steps = 7 updates, so one pick of a big arm locks the envs into that arm for several updates.
+The teacher's later choices are then mostly not played, and the arm it gets credit for finishing isn't the one
+the student was trained on. This should shrink as the policy gets faster, but at 150 updates it hasn't.
+**Change made:** none, kept as a finding. Possible fixes (spec change on `main`, agree with Person B):
+reset all envs at each update boundary (cut running episodes as truncations); or give the teacher credit per
+finished episode, by start arm, whenever it finishes. Re-check the rate in the `uniform_all` sanity run.
+
+### 2026-12-12: Milestone 2 overfit check (arm 0 only): passes, near-optimal by ~50 updates
+**Who:** Person A
+**Run config:** `python -m student.sanity_train --arms 0 --total-steps 200000 --name overfit_arm0`
+(seed 0, PPOConfig defaults, MPS device, 196 updates), commit c3ef1e0 + uncommitted milestone 2.
+CSV: `results/student_debug/overfit_arm0.csv`.
+**Expected:** arm-0 success climbs above about 0.9.
+**What happened:** passes, but success is not the evidence: a random policy already succeeds 98% on
+arm 0 (milestone 2 random-policy check: arm 0 success 0.98, mean length 43 vs optimal ~4). The real
+evidence is return and episode length, which reach optimal:
+
+| updates | batch_success | mean_return | mean_ep_len | entropy | approx_kl | clipfrac | expl. var. | value_loss |
+|---|---|---|---|---|---|---|---|---|
+| 1-10 | 0.981 | 0.897 | 22.0 | 1.177 | 0.0086 | 0.119 | 0.30 | 0.024 |
+| 41-50 | 1.000 | 0.980 | 4.27 | 0.188 | 0.0075 | 0.057 | -0.31 | 0.0015 |
+| 187-196 | 1.000 | 0.981 | 4.17 | 0.048 | 0.0049 | 0.024 | 0.03 | 0.0008 |
+
+Optimal on arm 0 is about 4.0 steps / return 0.982. frac_timeout 0 after update ~20. SPS 1,874.
+Eval at update 196: [1.0, 0.30, 0.0, 0.70, 0.10, 0.0, 0.50, 0.0, 0.0].
+**Diagnostics:** approx_kl stays under 0.025 and clipfrac falls steadily: stable updates. Explained
+variance drops to around 0 once solved: returns all sit near 0.98, so there is almost no variance left to
+explain (value_loss ~1e-3). That's an artefact of a solved task, not a broken critic.
+**Explanation:** PPO + CNN works end to end. Side finding for the report: specialising on arm 0 makes
+the policy *worse than random* on other arms (arm 3: 0.70 vs random 0.90; arm 6: 0.50 vs 0.77;
+arm 1: 0.30 vs 0.56), because entropy collapses to ~0.05 on one maze type.
+**Change made:** none.
+
+### 2026-12-12: Milestone 2 surprises and changes
+**Who:** Person A
+**Run config:** benchmarks on an Apple M5 (10 cores), torch 2.15, PPOConfig defaults.
+**Expected:** >= 1,000 SPS on CPU with `torch.set_num_threads(1)`.
+**What happened:**
+- CPU is too slow: 462 SPS with 1 thread, 658 with 4 (about 50 min per 2M-step run). The PPO update
+  takes ~90% of the time; env stepping ~3 ms per 1,024-step rollout. The two 64-channel 3x3 convs take
+  ~85% of each minibatch step (25 + 45 ms of 83 ms). channels_last and torch.compile gave no gain.
+- The Apple GPU (MPS) gives 1,918 SPS (~17 min per run) with the same network and hyperparameters, and
+  one evaluate() takes 2.5 s (vs 6.9 s CPU). Same-seed runs gave identical numbers on MPS.
+- A random policy already solves arm 0 98% of the time, and random-policy difficulty is not monotonic in
+  arm number: success 0.98 / 0.56 / 0.34 (7x7), 0.90 / 0.32 / 0.04 (11x11), 0.77 / 0.13 / 0.00 (15x15).
+  "Short" on a bigger maze is easier than "medium" on a smaller one for an untrained agent.
+**Diagnostics:** see the numbers above.
+**Explanation:** convolution backward passes on 15x15x64 maps dominate, and the CPU can't keep up.
+**Change made:** the student defaults to `device="auto"` (MPS if available, else CPU), with
+`torch.set_num_threads(4)` (fastest on CPU, and faster evaluation on MPS). This departs from the spec's
+"trains on a CPU" (§2, §12); network and §12 hyperparameters unchanged. The learning test (test 8) and the
+overfit check use mean return, not success, because arm-0 success is saturated at initialisation.
+
 ### 2026-12-10: Milestone 1 (maze + MazeEnv): no training struggles yet, three things to remember
 **Who:** Person A
 **Run config:** no training; `python -m student.maze_stats` (500 mazes per arm, seeds 0-499) and the env tests.
