@@ -44,11 +44,17 @@ def test_ctx_follows_ema_and_eval_overwrite(tmp_path):
     df = _run(tmp_path, 120)
     ctx = df[[f"ctx_{i}" for i in range(9)]].to_numpy()
     evals = df[[f"eval_success_{i}" for i in range(9)]].to_numpy()
+    # §9: the reward baseline is a training-only EMA that evaluations don't overwrite, so it is
+    # rebuilt here from batch_success; it equals the ctx columns only until the first evaluation.
+    train_ema = np.zeros(9)
     for i in range(len(df) - 1):
         expected = ctx[i].copy()
         arm, bs = df["arm"][i], df["batch_success"][i]
         if not np.isnan(bs):
-            assert np.isclose(df["teacher_reward"][i], bs - ctx[i][arm])
+            assert np.isclose(df["teacher_reward"][i], bs - train_ema[arm])
+            if df["update"][i] <= 100:
+                assert np.isclose(train_ema[arm], ctx[i][arm])
+            train_ema[arm] = 0.9 * train_ema[arm] + 0.1 * bs
             expected[arm] = 0.9 * expected[arm] + 0.1 * bs
         if not np.isnan(evals[i]).any():
             expected = evals[i]
