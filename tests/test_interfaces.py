@@ -78,6 +78,29 @@ def test_context_ignores_nan_and_overwrites_from_eval():
         ctx.overwrite_from_eval(np.zeros(8))
 
 
+def test_eval_changes_context_but_not_learning_progress():
+    ctx = ContextTracker()
+    rng = np.random.default_rng(0)
+    for _ in range(30):  # before any evaluation, the two EMAs are the same
+        arm, bs = int(rng.integers(9)), float(rng.random())
+        assert ctx.learning_progress(arm, bs) == pytest.approx(bs - ctx.vector()[arm])
+        ctx.update(arm, bs)
+    np.testing.assert_array_equal(ctx.vector(), ctx.train_ema)
+
+    before = [ctx.learning_progress(a, 0.5) for a in range(9)]
+    ctx.overwrite_from_eval(np.linspace(0, 1, 9))
+    np.testing.assert_allclose(ctx.vector(), np.linspace(0, 1, 9))  # the context changes...
+    assert [ctx.learning_progress(a, 0.5) for a in range(9)] == before  # ...the reward baseline doesn't
+
+    ctx.update(3, 1.0)  # afterwards both EMAs keep stepping, from their own values
+    assert ctx.vector()[3] == pytest.approx(0.9 * 0.375 + 0.1)
+    assert ctx.learning_progress(3, 0.5) == pytest.approx(0.5 - (0.9 * (0.5 - before[3]) + 0.1))
+    lp = ctx.learning_progress(3, 0.5)
+    ctx.update(3, float("nan"))  # NaN changes neither
+    assert ctx.vector()[3] == pytest.approx(0.9 * 0.375 + 0.1)
+    assert ctx.learning_progress(3, 0.5) == lp
+
+
 # --- logger (spec §13) ---
 
 def test_logger_columns_match_spec():

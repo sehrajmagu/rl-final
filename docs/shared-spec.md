@@ -12,7 +12,7 @@ The decisions both halves of the project must agree on, each with the reason beh
 - The DFS layout needs odd sizes.
 - 7×7 is small enough for PPO to learn from scratch quickly. The teacher needs some arm where the student can make progress early on.
 - 15×15 is big enough that PPO from scratch will probably fail. That failure is the reason a curriculum is needed, and it's a good "struggles" plot.
-- It still trains on a CPU.
+- It trains in about 20 minutes per run on this laptop; see the device rule in section 12.
 - 11 sits evenly in between.
 
 ## 3. Path-length bins (difficulty within a size)
@@ -30,12 +30,16 @@ The decisions both halves of the project must agree on, each with the reason beh
 
 ## 5. Observation and action
 **Decision:**
-- Observation: the full grid, padded to 15×15 with the padding counted as wall. It has 3 binary channels: wall, agent, goal. Shape (3, 15, 15).
-- Network: a small CNN, the same one for every size.
+- Env observation (unchanged): the full grid, with the N × N maze at the top-left of a 15×15 grid and the padding counted as wall. It has 3 binary channels: wall, agent, goal. Shape (3, 15, 15).
+- Student view (`PPOConfig.egocentric = True`): the PPO student converts each env observation into a (3, 29, 29) view centred on the agent. Grid cell (r, c) goes to (r − r_agent + 14, c − c_agent + 14), so the agent is always at (14, 14); everything outside the 15×15 grid is wall. The env, the evaluation envs and `FakeStudent` are not affected.
+- Network: a small CNN, the same one for every size: conv 3→32 (3×3, padding 1), conv 32→64 (3×3, **stride 2**, padding 1; 29 → 15), conv 64→64 (3×3, padding 1), each followed by ReLU, then Linear(64·15·15 → 256) + ReLU, an actor head Linear(256 → 4) and a critic head Linear(256 → 1).
 - Actions: 4 absolute moves (up, down, left, right). Walking into a wall is a no-op.
+- *Replaces:* the student fed the top-left-anchored (3, 15, 15) grid straight into the CNN, with stride 1 in every conv.
 **Why:**
 - Full observation makes the task a true MDP, so plain PPO works without memory (an LSTM). With MiniGrid's partial view, the agent would need memory, which is too much for this timeline.
 - Padding lets one network play every size. That's essential, since the point of a curriculum is that skills from small mazes transfer to big ones.
+- With the top-left-anchored grid, skills learned on 7×7 didn't transfer to bigger mazes: in the uniform sanity run the student solved 7×7 but stayed at or below a random policy on 11×11 and 15×15. Centring on the agent makes "the corridor next to me" look the same at every position and every maze size. See `docs/struggles.md`, 2026-12-13 "Sanity runs" and "Three fixes together".
+- The stride-2 conv brings the 29×29 view back to 15×15, so the last conv and the Linear layer keep their old size and training speed stays about the same (~1,570 against ~1,910 steps per second on MPS).
 - Absolute moves avoid MiniGrid's turn-then-forward controls, which roughly triple the episode length.
 
 ## 6. Reward and episode length
@@ -43,21 +47,34 @@ The decisions both halves of the project must agree on, each with the reason beh
 - Reaching the goal at step t gives reward 1 − 0.9 · (t / T_max), and the episode ends.
 - Every other step gives 0.
 - T_max = 4N² (196, 484 and 900 steps).
+- This is the env's reward, and it is unchanged. **During training only**, the PPO student's envs add potential-based shaping (`PPOConfig.shaping_coef = 0.01`) to every step's reward: F = γ · Φ(s′) − Φ(s), with Φ(s) = −0.01 · d(s), where d(s) is the BFS distance from the agent's cell to the goal along the maze, Φ = 0 at the goal, and γ = 0.99 (PPO's γ). The distance map is computed once per episode, from the goal.
+- Evaluation, success, `batch_success`, `n_finished` and the teacher reward are all unshaped. Evaluation builds its own unshaped envs.
+- *Replaces:* the sparse goal reward alone during training.
 **Why:**
 - This is MiniGrid's reward scheme. Returns stay in [0, 1], success is always worth more than failure, and faster solutions still score higher.
 - A per-step penalty, which I suggested earlier, would give a failed 15×15 episode a return of about −9. That would swamp the +1 for success and distort the value function across sizes, so I've dropped it.
 - 4N² gives early exploration a fair chance without letting episodes run forever.
+- Shaping: with only the sparse goal reward, the student rarely reached the goal on the long-path 11×11 and 15×15 mazes (a random policy succeeds on 0–13% of them), so PPO had almost nothing to learn from there. Potential-based shaping (Ng, Harada & Russell 1999) gives a dense signal without changing the optimal policy.
+- Shaping uses the true BFS distance to the goal, computed by the env from the maze. The agent sees the whole maze, so this isn't hidden information, but the shaping hands it the distance directly instead of leaving the agent to learn it from the goal reward. The results are therefore "PPO with the goal distance given during training", and the report should say so. Keeping evaluation and every teacher statistic unshaped means the teacher comparison is still on success. See `docs/struggles.md`, 2026-12-13 "Three fixes together".
+- With γ < 1, bumping into a wall (no move) earns a small positive F = 0.01 · d · (1 − γ). It is harmless here, but worth knowing.
 
 ## 7. When the teacher acts
 **Decision:**
 - Once per PPO update. With 8 parallel environments × 128 steps, that's 1,024 environment steps per update.
-- Any episode that starts during the update uses the chosen arm. Episodes already in progress finish their current maze.
-- **batch_success(a)** is the success rate over the episodes that *finished* during this update and were *started on arm a*, whether they started in this update or an earlier one. Timeouts at T_max count as failures. **n_finished** is the number of such episodes. If n_finished = 0, batch_success is NaN.
+- At the start of every update, all 8 envs are reset onto the chosen arm (`PPOConfig.reset_each_update = True`), so every episode in the update is on that arm. The first update seeds the envs with seed · 1000 + i; later resets draw from each env's own RNG.
+- The reset happens at the start of the *next* rollout, not the end of the current one. The current update's GAE therefore still bootstraps from the value of the cut episode's last state, as for any episode still running at a rollout boundary; the cut is not a terminal state.
+- **batch_success(a)** is the success rate over this update's counted episodes on arm a:
+  - every episode that finished during the update (reached the goal; T_max can't be reached within one 128-step rollout);
+  - plus one failed episode for each env that spent the whole rollout on one unfinished episode (a "cut" episode);
+  - an env that finished at least one episode has its unfinished last episode ignored.
+- **n_finished** is the number of counted episodes. Every env contributes at least one, so n_finished ≥ 8 and batch_success is never NaN for the PPO student.
+- *Replaces:* "Any episode that starts during the update uses the chosen arm. Episodes already in progress finish their current maze." batch_success then counted episodes that finished during the update and were started on arm a, possibly in an earlier update, and was NaN when there were none.
 **Why:**
 - Choosing per update gives clean credit: "we trained on arm a, then measured the change on arm a".
 - Choosing per episode would mix arms inside one batch and make the reward signal much noisier.
 - About 2,000 decisions per run is plenty for a bandit to learn from.
-- A 15×15 episode can last up to 900 steps, far longer than the 128 steps each environment takes per update. Counting episodes by the arm they started on keeps the credit with the arm that produced them; logging n_finished shows how much evidence each reward rests on.
+- Under the old rule, about 65% of updates in the uniform sanity run gave the teacher no reward (n_finished = 0), steady for the whole run, and 86% when training only on arm 8. One pick of a big arm kept all 8 envs on that arm for several updates, because an untrained policy needs up to 900 steps for a 15×15 maze. So the teacher's later picks often weren't played. See `docs/struggles.md`, 2026-12-12 "Most updates give no batch_success" and 2026-12-13 "Three fixes together".
+- Counting a whole-rollout failure gives the teacher evidence on every update. Ignoring an unfinished last episode avoids penalising a good agent for a maze it started a few steps before the cut.
 
 ## 8. Context
 **Decision:**
@@ -65,6 +82,7 @@ The decisions both halves of the project must agree on, each with the reason beh
 - After each update, the chosen arm's entry is updated as an exponential moving average: ema ← 0.9 · ema + 0.1 · batch_success. When batch_success is NaN, the entry is left unchanged.
 - Every 100 updates, the held-out evaluation (section 11) overwrites all 9 entries with fresh measurements.
 - All entries start at 0. The teacher may append a bias term of 1.
+- This context EMA is only what the teacher sees. The teacher reward uses a second, training-only EMA (section 9), which evaluations never overwrite. Both are in `ContextTracker` (`common/context.py`).
 **Why:**
 - Training success costs no extra environment steps.
 - α = 0.1 averages over roughly the last 10 batches. That smooths noise while still following real improvement.
@@ -73,7 +91,9 @@ The decisions both halves of the project must agree on, each with the reason beh
 
 ## 9. Teacher reward (learning progress)
 **Decision:**
-- reward = batch_success(a) − ema_before(a). This is signed and lies in [−1, 1].
+- reward = batch_success(a) − train_ema_before(a). This is signed and lies in [−1, 1].
+- train_ema is a second per-arm EMA with the same α = 0.1: it starts at 0, steps with the context EMA on every non-NaN batch_success, and is **not** overwritten by evaluations. Before the first evaluation it equals the context.
+- *Replaces:* reward = batch_success(a) − ema_before(a), with the context EMA (section 8) as the baseline.
 - EXP3 needs rewards in [0, 1], so it uses (reward + 1) / 2.
 - When batch_success is NaN (no finished episodes on the arm), the teacher gets no update for that step and teacher_reward is logged as empty.
 - Optional ablation: raw batch_success as the reward, selected with `run.py --teacher-reward success` (default `progress`). Ablation runs write `results/{teacher}-success_seed{s}.csv`.
@@ -81,6 +101,7 @@ The decisions both halves of the project must agree on, each with the reason beh
 - Rewarding raw success teaches the teacher to serve easy mazes forever.
 - Rewarding *improvement* steers it toward the edge of the student's ability, which is the point of a curriculum. This idea comes from Graves 2017 and Matiisen 2017.
 - Signed progress is the simplest version to explain. Absolute progress (Portelas 2019) is the natural follow-up and can go in the discussion.
+- A separate baseline, because evaluation success and batch_success measure different things. Evaluation allows T_max steps on 20 fixed held-out mazes. batch_success allows one 128-step rollout on random training mazes (section 15). With the context EMA as the baseline, every evaluation replaced it with the higher, non-comparable evaluation number, so the next rewards on hard arms were biased downward until the EMA drifted back. A training-only EMA compares like with like.
 
 ## 10. Interface
 **Decision:**
@@ -116,19 +137,27 @@ The teachers are uniform random, EXP3 and D-LinUCB (discounted LinUCB). The stud
 ## 12. Budget and seeds
 **Decision:**
 - 2M environment steps per run (about 1,950 updates).
-- The same CleanRL PPO hyperparameters for every teacher: 8 environments, 128 steps, learning rate 2.5e-4, 4 epochs, 4 minibatches, clip 0.2, entropy coefficient 0.01.
+- The same PPO settings for every teacher, the complete `PPOConfig` in `student/ppo_student.py`:
+  - From CleanRL's PPO: 8 environments, 128 steps, learning rate 2.5e-4, 4 epochs, 4 minibatches, clip 0.2, entropy coefficient 0.01.
+  - Also CleanRL defaults: `gamma=0.99`, `gae_lambda=0.95`, `vf_coef=0.5`, `max_grad_norm=0.5`, `norm_adv=True`, `clip_vloss=True`.
+  - `anneal_lr=True`: linear decay over 1,953 updates (2M / 1,024), clamped at 0. A run takes 1,954 updates, because `run.py` stops only once 2M steps are passed, so the last update has learning rate 0.
+  - Adam with `eps=1e-5`; orthogonal initialisation (std √2 for the hidden layers, 0.01 for the actor head, 1 for the critic head; biases 0).
+  - `reset_each_update=True` (section 7), `shaping_coef=0.01` (section 6), `egocentric=True` (section 5).
+- Device: Apple GPU (MPS) when available, else CPU, with `torch.set_num_threads(4)`. All 9 runs use the same device.
 - Seeds 0, 1 and 2.
 - 3 teachers × 3 seeds = 9 runs.
 **Why:**
 - A fixed, shared budget is the only fair comparison.
-- 2M steps should take roughly 20 to 40 minutes on a laptop CPU.
+- 2M steps take about 21 minutes on MPS with these settings (about 1,570 steps per second). On this laptop's CPU, PPO ran at only about 660 steps per second, so MPS is used when available.
+- One device for all 9 runs, because results can differ slightly between devices.
+- The last three switches were added after the sanity runs (2026-12-13) and were tested together, so their separate effects aren't known. See `docs/struggles.md`.
 - **Checkpoint:** the student side should first confirm that uniform random training learns the 7×7 arms within 2M steps. If it doesn't, adjust the PPO settings for *every* teacher before running experiments, and document it as a struggle.
 
 ## 13. Logging
 **Decision:** one CSV per run, at `results/{teacher}_seed{s}.csv`, with one row per update:
 `update, env_steps, arm, teacher_reward, ctx_0..ctx_8, batch_success, n_finished, eval_success_0..eval_success_8, approx_kl, clipfrac, entropy, explained_variance, value_loss`
 - ctx_0..ctx_8 are the context the teacher saw when choosing this row's arm (before this update's EMA step or evaluation).
-- teacher_reward is the value passed to `Teacher.update` (signed learning progress, or batch success for the ablation).
+- teacher_reward is the value passed to `Teacher.update` (signed learning progress, or batch success for the ablation). Learning progress uses the training-only EMA (section 9), which isn't logged. So after the first evaluation, teacher_reward can't be recomputed from the ctx columns; it can be recomputed by replaying the EMA over the batch_success column.
 - The eval columns are empty except on evaluation updates. Missing and NaN values are written as empty cells.
 - PPO diagnostics go in the same row (NaN, so empty, for the fake student).
 - Runs with the fake student go to `results/fake/` so they never overwrite real runs.
@@ -141,11 +170,12 @@ The teachers are uniform random, EXP3 and D-LinUCB (discounted LinUCB). The stud
 
 ## 15. Clarifications (added during repository setup)
 **batch_success:**
-- The success rate over episodes that finished during this update and were started on the chosen arm. This includes episodes on that arm that began in an earlier update.
-- Timeouts count as failures.
-- If no such episode finished, batch_success is NaN. run.py then skips both teacher.update and the EMA update for that step, and logs NaN.
-- Also log n_finished, the number of counted episodes.
-- **Known bias:** on 15×15 mazes, the episodes that finish within one 128-step rollout are disproportionately quick successes, so batch_success on hard arms is biased upward early in training. Document this in the report rather than hiding it.
+- It means "solved within this update's 128-step rollout": the success rate over this update's counted episodes on the chosen arm, with cut episodes counted as failures (section 7).
+- Also log n_finished, the number of counted episodes (at least 8 for the PPO student).
+- **Caveat:** batch_success measures speed-limited success, not success within T_max. An episode can last at most 128 steps in training, against T_max = 196 to 900 in evaluation, so on hard arms batch_success sits below the evaluation success rate. In the uniform sanity run, arm 8 had 8% training success against 25% in evaluation. Document this in the report.
+- *Replaces:* the "known bias" note: on 15×15 mazes, episodes finishing within one rollout were disproportionately quick successes, so batch_success was biased upward early in training. With every episode starting at the update and cut failures counted, that bias is much smaller, but not gone: an env that finished at least one episode has its unfinished last episode ignored, and that episode is more likely to be a failure, so a small upward bias remains.
+- NaN handling stays: if batch_success is NaN, `run.py` skips both teacher.update and the EMA update for that step, and logs NaN. The PPO student no longer produces NaN, but `FakeStudent` and edge cases still can.
+- **For Person B:** `FakeStudent._sample_batch` should now return at least 8 episodes per update, with long-episode failures counted as cut failures, to match the real student.
 
 **ctx_0..ctx_8 in the CSV:** the context the teacher saw, meaning the one passed to `choose()` and `update()` on that row.
 
