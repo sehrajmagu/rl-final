@@ -37,12 +37,27 @@ class MazeEnv(gym.Env):
       otherwise the maze seed is drawn from `train_seed_range`, below the eval seeds.
     - info (every reset and step): arm (the episode's starting arm), maze_seed, size,
       optimal_len. On the final step also success (bool).
+    - Optional reward shaping (off by default, used only in training): with shaping_coef > 0,
+      each step's reward gets F = gamma * Phi(s') - Phi(s), Phi(s) = -shaping_coef * d(s), where
+      d is the BFS distance to the goal and Phi = 0 at the goal (potential-based shaping, Ng,
+      Harada & Russell 1999). info["shaping"] holds F, so reward - info["shaping"] is the
+      unshaped reward. Success never depends on shaping.
     """
 
     metadata = {"render_modes": ["ansi"], "render_fps": 4}
 
-    def __init__(self, arm: int = 0, train_seed_range: tuple[int, int] = (0, EVAL_SEED_OFFSET)):
+    def __init__(
+        self,
+        arm: int = 0,
+        train_seed_range: tuple[int, int] = (0, EVAL_SEED_OFFSET),
+        shaping_coef: float = 0.0,
+        shaping_gamma: float = 0.99,
+    ):
         super().__init__()
+        if shaping_coef < 0:
+            raise ValueError(f"shaping_coef must be >= 0, got {shaping_coef}")
+        self.shaping_coef = float(shaping_coef)
+        self.shaping_gamma = float(shaping_gamma)
         lo, hi = train_seed_range
         if not 0 <= lo < hi <= EVAL_SEED_OFFSET:
             raise ValueError(f"train_seed_range must lie in [0, {EVAL_SEED_OFFSET}), got {train_seed_range}")
@@ -71,6 +86,8 @@ class MazeEnv(gym.Env):
         self._grid, self._agent, self._goal = grid, start, goal
         self._t, self._t_max, self._n = 0, t_max(n), n
         self._done = False
+        if self.shaping_coef > 0:
+            self._dist_to_goal = bfs_distances(grid, goal)  # once per episode, from the goal
         self._info = {
             "arm": arm,
             "maze_seed": maze_seed,
@@ -105,10 +122,19 @@ class MazeEnv(gym.Env):
         terminated = self._agent == self._goal
         truncated = not terminated and self._t >= self._t_max
         reward = goal_reward(self._t, self._n) if terminated else 0.0
+        if self.shaping_coef > 0:
+            phi_next = 0.0 if terminated else self._phi(self._agent)
+            shaping = self.shaping_gamma * phi_next - self._phi((r, c))
+            reward += shaping
+            info["shaping"] = shaping
         if terminated or truncated:
             self._done = True
             info["success"] = terminated
         return self._obs.copy(), reward, terminated, truncated, info
+
+    def _phi(self, cell: tuple[int, int]) -> float:
+        """Shaping potential: minus shaping_coef times the BFS distance from `cell` to the goal."""
+        return -self.shaping_coef * float(self._dist_to_goal[cell])
 
     def render(self) -> str:
         if self._grid is None:

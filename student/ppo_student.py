@@ -15,7 +15,17 @@ import torch
 import torch.nn as nn
 from torch.distributions.categorical import Categorical
 
-from common.constants import N_ACTIONS, NUM_ENVS, NUM_STEPS, OBS_SHAPE, STEPS_PER_UPDATE, TOTAL_STEPS
+from common.constants import (
+    AGENT_CH,
+    MAX_SIZE,
+    N_ACTIONS,
+    NUM_ENVS,
+    NUM_STEPS,
+    OBS_SHAPE,
+    STEPS_PER_UPDATE,
+    TOTAL_STEPS,
+    WALL_CH,
+)
 from student import evaluate as evaluate_mod
 from student.env import MazeEnv
 
@@ -40,6 +50,34 @@ class PPOConfig:
     anneal_lr: bool = True
     # LR annealing horizon in updates: the spec's 2M-step budget (run.py doesn't pass total_steps).
     anneal_updates: int = TOTAL_STEPS // STEPS_PER_UPDATE  # 1953
+    # Fixes for the sanity-run problems (docs/struggles.md, 2026-12-13). All off by default;
+    # switching any on for the real runs needs a spec change on main (same for every teacher).
+    reset_each_update: bool = False
+    """Reset all envs at the start of every rollout, so each update plays only the chosen arm."""
+    shaping_coef: float = 0.0
+    """Potential-based shaping on BFS distance to the goal (training envs only; 0 = off)."""
+    egocentric: bool = False
+    """Re-centre each observation on the agent: (3, 15, 15) -> (3, 29, 29), padding = wall."""
+
+
+EGO_SIZE = 2 * MAX_SIZE - 1  # 29: the agent sits at (14, 14) and can see the whole 15x15 grid
+
+
+def egocentric_view(obs: np.ndarray) -> np.ndarray:
+    """(B, 3, 15, 15) env observations -> (B, 3, 29, 29), centred on the agent.
+
+    Each grid cell (r, c) goes to (r - ar + 14, c - ac + 14) for agent position (ar, ac).
+    Everything outside the 15x15 grid is wall (it is unreachable anyway, like the padding
+    the env already adds around small mazes).
+    """
+    b, _, h, w = obs.shape
+    c0 = EGO_SIZE // 2
+    out = np.zeros((b, obs.shape[1], EGO_SIZE, EGO_SIZE), dtype=np.float32)
+    out[:, WALL_CH] = 1.0
+    flat = obs[:, AGENT_CH].reshape(b, -1).argmax(axis=1)
+    for i, (ar, ac) in enumerate(zip(flat // w, flat % w)):
+        out[i, :, c0 - ar:c0 - ar + h, c0 - ac:c0 - ac + w] = obs[i]
+    return out
 
 
 def resolve_device(device: str = "auto") -> torch.device:
@@ -56,15 +94,33 @@ def layer_init(layer: nn.Module, std: float = math.sqrt(2), bias_const: float = 
 
 
 class Agent(nn.Module):
-    """One CNN for every maze size; no pooling, because the agent's exact position matters."""
+    """One CNN for every maze size.
 
-    def __init__(self):
+    Default (15x15 grid view): no pooling, because the agent's exact position matters.
+    Egocentric (29x29, agent at the centre): the second conv has stride 2 (29 -> 15), so the
+    last conv and the Linear layer are the same size as the default network and speed stays
+    about the same. Position is implicit in the centring, so the downsampling loses less.
+    """
+
+    def __init__(self, egocentric: bool = False):
         super().__init__()
-        c, h, w = OBS_SHAPE
+        c = OBS_SHAPE[0]
+        if egocentric:
+            convs = [
+                layer_init(nn.Conv2d(c, 32, 3, padding=1)), nn.ReLU(),
+                layer_init(nn.Conv2d(32, 64, 3, stride=2, padding=1)), nn.ReLU(),  # 29 -> 15
+                layer_init(nn.Conv2d(64, 64, 3, padding=1)), nn.ReLU(),
+            ]
+            h = w = (EGO_SIZE + 1) // 2
+        else:
+            convs = [
+                layer_init(nn.Conv2d(c, 32, 3, padding=1)), nn.ReLU(),
+                layer_init(nn.Conv2d(32, 64, 3, padding=1)), nn.ReLU(),
+                layer_init(nn.Conv2d(64, 64, 3, padding=1)), nn.ReLU(),
+            ]
+            _, h, w = OBS_SHAPE
         self.trunk = nn.Sequential(
-            layer_init(nn.Conv2d(c, 32, 3, padding=1)), nn.ReLU(),
-            layer_init(nn.Conv2d(32, 64, 3, padding=1)), nn.ReLU(),
-            layer_init(nn.Conv2d(64, 64, 3, padding=1)), nn.ReLU(),
+            *convs,
             nn.Flatten(),
             layer_init(nn.Linear(64 * h * w, 256)), nn.ReLU(),
         )
@@ -117,13 +173,16 @@ class PPOStudent:
         torch.manual_seed(seed)  # network init
         self.rng = np.random.default_rng(seed)  # minibatch shuffling
         self.gen = torch.Generator().manual_seed(seed)  # action sampling in training rollouts
-        self.agent = Agent().to(self.device)
+        self.agent = Agent(egocentric=cfg.egocentric).to(self.device)
+        self.obs_shape = (OBS_SHAPE[0], EGO_SIZE, EGO_SIZE) if cfg.egocentric else OBS_SHAPE
         self.optimizer = torch.optim.Adam(self.agent.parameters(), lr=cfg.learning_rate, eps=1e-5)
 
-        self.envs = [MazeEnv() for _ in range(cfg.num_envs)]
+        # Shaping only in the training envs; evaluation builds its own unshaped envs.
+        self.envs = [MazeEnv(shaping_coef=cfg.shaping_coef, shaping_gamma=cfg.gamma) for _ in range(cfg.num_envs)]
         self.next_obs = None  # envs are reset on the first update, so first episodes use its arm
         self.next_done = torch.zeros(cfg.num_envs, device=self.device)
         self.ep_len = np.zeros(cfg.num_envs, dtype=np.int64)
+        self.ep_shaped_ret = np.zeros(cfg.num_envs, dtype=np.float64)  # sum of shaped rewards
         self.update = 0
         self.debug: list[dict] = []
         self.last_episodes: list[dict] = []  # every episode that finished in the last update
@@ -131,7 +190,7 @@ class PPOStudent:
         n, s = cfg.num_steps, cfg.num_envs
         self.batch_size = n * s
         self.minibatch_size = self.batch_size // cfg.num_minibatches
-        self.obs = torch.zeros((n, s, *OBS_SHAPE), device=self.device)
+        self.obs = torch.zeros((n, s, *self.obs_shape), device=self.device)
         self.actions = torch.zeros((n, s), dtype=torch.long, device=self.device)
         self.logprobs = torch.zeros((n, s), device=self.device)
         self.rewards = torch.zeros((n, s), device=self.device)
@@ -140,10 +199,16 @@ class PPOStudent:
 
     # --- acting -------------------------------------------------------------------------
 
+    def _prep(self, obs_batch: np.ndarray) -> torch.Tensor:
+        """Env observations (B, 3, 15, 15) -> network input on the device."""
+        if self.config.egocentric:
+            obs_batch = egocentric_view(obs_batch)
+        return torch.as_tensor(obs_batch, dtype=torch.float32, device=self.device)
+
     @torch.no_grad()
     def act(self, obs_batch: np.ndarray, generator: torch.Generator) -> np.ndarray:
-        """Sampled actions for a batch of observations (used by evaluate)."""
-        x = torch.as_tensor(obs_batch, dtype=torch.float32, device=self.device)
+        """Sampled actions for a batch of env observations (used by evaluate)."""
+        x = self._prep(obs_batch)
         action, _, _, _ = self.agent.get_action_and_value(x, generator=generator)
         return action.cpu().numpy()
 
@@ -156,12 +221,22 @@ class PPOStudent:
     def _rollout(self, arm: int) -> None:
         cfg = self.config
         for env in self.envs:
-            env.set_arm(arm)  # running episodes keep their maze (spec §7)
-        if self.next_obs is None:
-            obs = [env.reset(seed=self.seed * 1000 + i)[0] for i, env in enumerate(self.envs)]
-            self.next_obs = torch.as_tensor(np.stack(obs), device=self.device)
+            env.set_arm(arm)  # running episodes keep their maze (spec §7), unless reset below
+        if self.next_obs is None or cfg.reset_each_update:
+            # Seeds only on the first update; later resets draw from each env's own RNG.
+            first = self.next_obs is None
+            obs = [env.reset(seed=self.seed * 1000 + i if first else None)[0] for i, env in enumerate(self.envs)]
+            self.next_obs = self._prep(np.stack(obs))
+            # reset_each_update cuts the previous update's running episodes *here*, at the start
+            # of the new rollout, not at the end of the old one: the old rollout's GAE has already
+            # bootstrapped from V(next_obs) of the cut episode's last state, as for any episode
+            # still running at a rollout boundary. The cut is not a terminal state.
+            self.next_done = torch.zeros(cfg.num_envs, device=self.device)
+            self.ep_len[:] = 0
+            self.ep_shaped_ret[:] = 0.0
 
         self.last_episodes = []
+        finished_any = np.zeros(cfg.num_envs, dtype=bool)
         for step in range(cfg.num_steps):
             self.obs[step] = self.next_obs
             self.dones[step] = self.next_done
@@ -173,19 +248,38 @@ class PPOStudent:
 
             next_obs, reward, done, finished = step_envs(self.envs, action.cpu().numpy())
             self.ep_len += 1
+            self.ep_shaped_ret += reward
             for i, info, final_reward in finished:
                 self.last_episodes.append({
+                    "env": i,
                     "arm": info["arm"],  # the arm the episode *started* on
                     "success": bool(info["success"]),
-                    "return": float(final_reward),  # the only non-zero reward is at the goal
+                    # Unshaped return: the only non-zero unshaped reward is at the goal.
+                    "return": float(final_reward - info.get("shaping", 0.0)),
+                    "shaped_return": float(self.ep_shaped_ret[i]),
                     "length": int(self.ep_len[i]),
+                    "cut": False,
                 })
                 self.ep_len[i] = 0
+                self.ep_shaped_ret[i] = 0.0
+                finished_any[i] = True
             self.rewards[step] = torch.as_tensor(reward, device=self.device)
-            self.next_obs = torch.as_tensor(next_obs, device=self.device)
+            self.next_obs = self._prep(next_obs)
             # Timeouts count as done with no bootstrapping, as in CleanRL. Known simplification:
             # the observation has no time feature, so the value can't anticipate the cut-off.
             self.next_done = torch.as_tensor(done, device=self.device)
+
+        if cfg.reset_each_update:
+            # An env that spent the whole rollout on one unfinished episode is counted as a
+            # failure, since the episode is about to be cut. An env that finished at least one
+            # episode this update has its unfinished last episode ignored (it may have started
+            # a few steps before the cut). So every env contributes, and n_finished >= num_envs.
+            for i in np.flatnonzero(~finished_any):
+                self.last_episodes.append({
+                    "env": int(i), "arm": self.envs[i].arm, "success": False, "return": 0.0,
+                    "shaped_return": float(self.ep_shaped_ret[i]), "length": int(self.ep_len[i]),
+                    "cut": True,
+                })
 
     def _gae(self) -> tuple[torch.Tensor, torch.Tensor]:
         cfg = self.config
@@ -207,7 +301,7 @@ class PPOStudent:
 
     def _ppo_update(self, advantages: torch.Tensor, returns: torch.Tensor) -> dict:
         cfg = self.config
-        b_obs = self.obs.reshape((-1, *OBS_SHAPE))
+        b_obs = self.obs.reshape((-1, *self.obs_shape))
         b_logprobs = self.logprobs.reshape(-1)
         b_actions = self.actions.reshape(-1)
         b_advantages = advantages.reshape(-1)
@@ -285,7 +379,8 @@ class PPOStudent:
         n_finished = len(own)
         batch_success = float(np.mean([e["success"] for e in own])) if own else float("nan")
 
-        eps = self.last_episodes
+        # Debug stats over episodes that really ended (goal or T_max); cut ones are counted apart.
+        eps = [e for e in self.last_episodes if not e["cut"]]
         self.debug.append({
             "update": self.update,
             "arm": arm,
@@ -300,8 +395,10 @@ class PPOStudent:
             "batch_success": batch_success,
             "n_finished": n_finished,
             "n_finished_all": len(eps),
-            "n_finished_other": len(eps) - n_finished,
+            "n_finished_other": len(eps) - sum(1 for e in eps if e["arm"] == arm),
+            "n_cut": sum(e["cut"] for e in self.last_episodes),
             "mean_return": float(np.mean([e["return"] for e in eps])) if eps else float("nan"),
+            "mean_shaped_return": float(np.mean([e["shaped_return"] for e in eps])) if eps else float("nan"),
             "mean_ep_len": float(np.mean([e["length"] for e in eps])) if eps else float("nan"),
             "frac_timeout": float(np.mean([not e["success"] for e in eps])) if eps else float("nan"),
             "adv_mean": float(advantages.mean()),
