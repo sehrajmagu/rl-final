@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from student.maze import bfs_distances
 from student.ppo_student import EGO_SIZE, PPOConfig, PPOStudent, egocentric_view
 
 SMALL = PPOConfig(num_steps=32)  # 256 steps per update, for tests that don't need full batches
+SWITCHES_OFF = dict(reset_each_update=False, shaping_coef=0.0, egocentric=False)  # before spec §12's fixes
 
 DEBUG_KEYS = {
     "update", "arm", "lr", "policy_loss", "value_loss", "entropy", "approx_kl", "clipfrac",
@@ -62,7 +64,7 @@ def test_lr_anneal_is_clamped_at_zero():
     assert s.debug[-1]["lr"] == 0.0
 
 
-# 3. start-arm accounting
+# 3. start-arm accounting (with reset_each_update off, where episodes span updates)
 
 def _check_accounting(s, arm, out):
     eps = s.last_episodes
@@ -76,7 +78,7 @@ def _check_accounting(s, arm, out):
 
 
 def test_long_episodes_from_old_arm_are_not_counted():
-    s = PPOStudent(seed=0)
+    s = PPOStudent(seed=0, config=PPOConfig(**SWITCHES_OFF))
     for _ in range(2):
         s.train_one_update(8)  # 15x15 long: episodes of up to 900 steps keep running
     out = s.train_one_update(0)
@@ -86,7 +88,7 @@ def test_long_episodes_from_old_arm_are_not_counted():
 
 
 def test_mixed_arms_in_one_update_are_split_by_start_arm():
-    s = PPOStudent(seed=0)
+    s = PPOStudent(seed=0, config=PPOConfig(**SWITCHES_OFF))
     for _ in range(2):
         s.train_one_update(2)  # 7x7 long: episodes end within 196 steps
     out = s.train_one_update(0)
@@ -164,9 +166,9 @@ def test_learns_on_arm_0():
     assert np.mean(returns[-10:]) > np.mean(returns[:10])
 
 
-# 9. fixes from docs/struggles.md (2026-12-13): all switches off by default
+# 9. big-maze fixes from docs/struggles.md (2026-12-13): on by default, as in spec §12
 
-# Recorded from commit a93d6b3 (before the switches existed): PPOStudent(seed=3, SMALL, CPU),
+# Recorded from commit a93d6b3 (before the switches existed): PPOStudent(seed=3, num_steps=32, CPU),
 # updates on arms 0, 1, 0. (batch_success, n_finished, approx_kl, value_loss) per update.
 REFERENCE_A93D6B3 = [
     (1.0, 7, 3.875582478940487e-05, 0.09515160322189331),
@@ -176,10 +178,17 @@ REFERENCE_A93D6B3 = [
 REFERENCE_PARAM_SUM = -993.5796680556615
 
 
-def test_switches_off_by_default_and_match_previous_results():
+def test_switch_defaults_match_spec():
     cfg = PPOConfig()
-    assert not cfg.reset_each_update and cfg.shaping_coef == 0.0 and not cfg.egocentric
-    s = PPOStudent(seed=3, config=SMALL, device="cpu")
+    assert cfg.reset_each_update is True and cfg.shaping_coef == 0.01 and cfg.egocentric is True
+    spec = (Path(__file__).resolve().parents[1] / "docs" / "shared-spec.md").read_text(encoding="utf-8")
+    section_12 = spec.split("\n## 12.")[1].split("\n## 13.")[0]
+    for name in SWITCHES_OFF:
+        assert f"`{name}={getattr(cfg, name)}`" in section_12
+
+
+def test_switches_off_match_previous_results():
+    s = PPOStudent(seed=3, config=PPOConfig(num_steps=32, **SWITCHES_OFF), device="cpu")
     for arm, (bs, n, kl, vl) in zip((0, 1, 0), REFERENCE_A93D6B3):
         out = s.train_one_update(arm)
         assert out["n_finished"] == n
@@ -189,7 +198,7 @@ def test_switches_off_by_default_and_match_previous_results():
     assert sum(p.double().sum().item() for p in s.agent.parameters()) == pytest.approx(REFERENCE_PARAM_SUM, rel=1e-9)
 
 
-RESET = PPOConfig(num_steps=32, reset_each_update=True)
+RESET = PPOConfig(num_steps=32, **{**SWITCHES_OFF, "reset_each_update": True})
 
 
 def _check_cut_rule(s, arm, out):
@@ -321,7 +330,7 @@ def test_no_shaping_info_by_default():
 
 
 def test_shaped_training_logs_raw_return_and_evaluation_is_unshaped():
-    shaped = PPOStudent(seed=2, config=PPOConfig(num_steps=64, shaping_coef=0.01))
+    shaped = PPOStudent(seed=2, config=PPOConfig(num_steps=64, **{**SWITCHES_OFF, "shaping_coef": 0.01}))
     assert all(env.shaping_coef == 0.01 for env in shaped.envs)
     shaped.train_one_update(0)
     d = shaped.debug[-1]
@@ -331,7 +340,7 @@ def test_shaped_training_logs_raw_return_and_evaluation_is_unshaped():
         assert e["return"] == 0.0 or 0.1 <= e["return"] <= 1.0
     assert d["mean_shaped_return"] != d["mean_return"]
     # Same weights, with and without shaping: identical evaluation (it builds unshaped envs).
-    plain = PPOStudent(seed=2, config=SMALL)
+    plain = PPOStudent(seed=2, config=PPOConfig(num_steps=32, **SWITCHES_OFF))
     plain.agent.load_state_dict(shaped.agent.state_dict())
     np.testing.assert_array_equal(evaluate_mod.evaluate(shaped, n_mazes=2), evaluate_mod.evaluate(plain, n_mazes=2))
 

@@ -50,13 +50,12 @@ class PPOConfig:
     anneal_lr: bool = True
     # LR annealing horizon in updates: the spec's 2M-step budget (run.py doesn't pass total_steps).
     anneal_updates: int = TOTAL_STEPS // STEPS_PER_UPDATE  # 1953
-    # Fixes for the sanity-run problems (docs/struggles.md, 2026-12-13). All off by default;
-    # switching any on for the real runs needs a spec change on main (same for every teacher).
-    reset_each_update: bool = False
+    # Big-maze fixes (docs/struggles.md, 2026-12-13), on for every teacher as in spec §12.
+    reset_each_update: bool = True
     """Reset all envs at the start of every rollout, so each update plays only the chosen arm."""
-    shaping_coef: float = 0.0
+    shaping_coef: float = 0.01
     """Potential-based shaping on BFS distance to the goal (training envs only; 0 = off)."""
-    egocentric: bool = False
+    egocentric: bool = True
     """Re-centre each observation on the agent: (3, 15, 15) -> (3, 29, 29), padding = wall."""
 
 
