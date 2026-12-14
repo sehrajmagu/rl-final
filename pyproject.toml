@@ -8,6 +8,7 @@ dependencies = [
     "torch",
     "gymnasium",
     "pandas",
+    "scipy",
     "matplotlib",
     "pytest",
     "tyro",
