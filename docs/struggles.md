@@ -46,7 +46,11 @@ observation that looks the same wherever the agent is, `uniform_all` gets clearl
 `uniform_all_fixed` is well above random on every hard arm by update 500 (arms 4-8: 0.75 / 0.45 / 0.90 /
 0.45 / 0.15) and keeps improving slowly. `scratch_arm8_fixed` never finishes a single arm-8 training
 episode (all 8 envs cut in every one of the 1,954 updates), so it never sees the goal reward, but the shaping
-alone teaches it to head towards goals: it ends above random on arms 0-2 and 4, still 0 on arm 8.
+alone teaches it to head towards goals: it ends above random on arms 2 and 4, about level on arms 0, 1 and
+5, below on arms 3, 6 and 7, and still 0 on arm 8. (Corrected 2026-12-15: this said "above random on arms
+0-2 and 4", but the table's random column was measured on different mazes. On the same 20 held-out mazes,
+averaged over 20 tries, random gets 0.97 / 0.68 / 0.28 / 0.91 / 0.24 / 0.05 / 0.74 / 0.09 / 0.01 on arms
+0-8, so arm 1 is 0.65 vs 0.68. See `plots/plot_results.py`, `sanity_runs.png`.)
 **Diagnostics:**
 - Teacher signal: updates with n_finished = 0: 64.9% -> 0.0% (`uniform_all`), 85.8% -> 0.0% (`scratch_arm8`);
   n_finished >= 8 by construction.
