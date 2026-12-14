@@ -1,0 +1,8 @@
+Drift diagnostics (fake student, LP reward):
+  Uniform                      V_T =    19.6   best-arm switches (25-step smoothed) =  56.3
+  EXP3.S                       V_T =    17.1   best-arm switches (25-step smoothed) =  52.1
+  D-LinUCB (shared, D=6)       V_T =    15.2   best-arm switches (25-step smoothed) =  53.5
+  Threshold (hand-coded)       V_T =    14.1   best-arm switches (25-step smoothed) =  61.8
+  arm only (MAB)   R2 fixed theta 0.002   R2 windowed 0.270   theta path length 6.05
+  shared D=6       R2 fixed theta 0.265   R2 windowed 0.464   theta path length 177.59
+  disjoint D=90    R2 fixed theta 0.422   R2 windowed 0.859   theta path length 830.03

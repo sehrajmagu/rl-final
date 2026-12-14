@@ -3,6 +3,13 @@ results/*.csv
 results/**/*.csv
 plots/*.png
 runs/
+teacher/prototype/results/main.npz
+
+# LaTeX build files
+teacher/report/*.aux
+teacher/report/*.log
+teacher/report/*.synctex.gz
+teacher/report/theory_section_preview.pdf
 
 # Python
 __pycache__/
