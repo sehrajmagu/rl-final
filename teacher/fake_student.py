@@ -8,11 +8,19 @@ The model:
   near `gate_floor` until the next-easier path bin of the same size passes about 0.5.
 - Spillover: neighbouring arms (path bin +-1 in the same size, size +-1 with the same
   path bin) get `spillover` times the same kind of improvement.
-- Each update, episodes finish at a rate set by the episode length (long when failing,
-  up to T_max), so 15x15 updates often have no finished episode and batch_success is NaN,
-  as with the real student.
-- batch_success is a binomial sample of the skill before the update (the rollout happens
-  before the gradient step). Evaluation is a binomial sample over 20 mazes per arm.
+- Each update simulates the real student's rollout and counting rule (spec §7): all
+  NUM_ENVS envs start a fresh episode on the chosen arm and run NUM_STEPS steps.
+  - Each episode succeeds with probability skill[a] (the skill before the update: the
+    rollout happens before the gradient step). A success takes an exponential number of
+    steps with mean `success_len_frac * T_max`; a failure runs to T_max, which never fits
+    in one rollout.
+  - Episodes that reach the goal within the rollout are counted. An env that finished none
+    counts one failed "cut" episode; an env that finished some ignores its unfinished last
+    episode.
+  - So n_finished >= NUM_ENVS and batch_success is never NaN. batch_success is
+    speed-limited: a success too slow for one rollout counts as a failure, so on 15x15 it
+    sits well below the skill, as with the real student (spec §15).
+- Evaluation is a binomial sample of the skill over 20 mazes per arm (T_max steps, no cut).
 """
 
 import math
@@ -22,6 +30,8 @@ import numpy as np
 from common.constants import (
     EVAL_MAZES_PER_ARM,
     N_ARMS,
+    NUM_ENVS,
+    NUM_STEPS,
     PATH_BINS,
     SIZES,
     STEPS_PER_UPDATE,
@@ -72,15 +82,30 @@ class FakeStudent:
         gain = scale * self.rates[size_idx] * self._gate(arm) * (1.0 - self.skill[arm])
         self.skill[arm] = min(1.0, self.skill[arm] + gain)
 
+    def _sample_env(self, p: float, mean_success_len: float) -> tuple[int, int]:
+        """One env's rollout (spec §7): (counted episodes, counted successes)."""
+        steps_left, successes = NUM_STEPS, 0
+        while True:
+            if self.rng.random() >= p:
+                break  # a failure runs to T_max > NUM_STEPS: unfinished at the cut
+            length = max(1, math.ceil(self.rng.exponential(mean_success_len)))
+            if length > steps_left:
+                break  # a success too slow to finish before the cut
+            steps_left -= length
+            successes += 1
+        if successes == 0:
+            return 1, 0  # the whole rollout was one unfinished episode: one cut failure
+        return successes, successes  # the unfinished last episode is ignored
+
     def _sample_batch(self, arm: int) -> tuple[int, float]:
         size_idx, _ = arm_to_size_path(arm)
-        T = t_max(SIZES[size_idx])
-        p = self.skill[arm]
-        mean_len = p * self.success_len_frac * T + (1.0 - p) * T
-        n_finished = int(self.rng.poisson(STEPS_PER_UPDATE / mean_len))
-        if n_finished == 0:
-            return 0, float("nan")
-        return n_finished, self.rng.binomial(n_finished, p) / n_finished
+        mean_success_len = self.success_len_frac * t_max(SIZES[size_idx])
+        n_finished = successes = 0
+        for _ in range(NUM_ENVS):
+            n, s = self._sample_env(self.skill[arm], mean_success_len)
+            n_finished += n
+            successes += s
+        return n_finished, successes / n_finished
 
     def train_one_update(self, arm: int) -> dict:
         n_finished, batch_success = self._sample_batch(arm)
