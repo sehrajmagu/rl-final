@@ -29,7 +29,7 @@ EMA_ALPHA = 0.1
 
 # §11 Evaluation
 EVAL_EVERY = 100
-EVAL_MAZES_PER_ARM = 300
+EVAL_MAZES_PER_ARM = 20
 EVAL_SEED_OFFSET = 1_000_000  # training maze seeds must stay below this
 
 

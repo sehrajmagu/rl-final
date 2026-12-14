@@ -85,11 +85,13 @@ FEATURES = {
 class DLinUCBTeacher(Teacher):
     """Contextual bandit on the 9-dim per-arm success context.
 
-    Defaults (shared features, gamma = 0.999, theoretical beta) were picked on the
-    fake student, seeds 100-105, then checked on seeds 200-209 through run.py.
+    gamma = 0.999 and the theoretical beta were picked with the "shared" features on the
+    fake student, seeds 100-105, then checked on seeds 200-209 through run.py. The default
+    features are "onehot", because "shared" can hardly prefer a medium arm (see
+    `onehot_features`).
 
-    features: "shared" (D = 6, default), "onehot" (dummy-coded grid position, D = 8)
-        or "disjoint" (one model per arm, D = 90).
+    features: "onehot" (dummy-coded grid position, D = 8, default), "shared" (linear grid
+        position, D = 6) or "disjoint" (one model per arm, D = 90).
     gamma: discount per round; effective memory is about 1 / (1 - gamma) rounds.
     lam: ridge regulariser.
     alpha: constant exploration width beta. None uses the theoretical beta_t of
@@ -97,7 +99,7 @@ class DLinUCBTeacher(Teacher):
         sigma = 1), S (bound on ||theta||) and delta (failure probability).
     """
 
-    def __init__(self, n_arms: int = N_ARMS, seed: int = 0, features: str = "shared",
+    def __init__(self, n_arms: int = N_ARMS, seed: int = 0, features: str = "onehot",
                  gamma: float = 0.999, lam: float = 1.0, alpha: float | None = None,
                  sigma: float = 1.0, S: float = 1.0, delta: float = 0.05):
         if features not in FEATURES:
