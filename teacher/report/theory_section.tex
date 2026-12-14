@@ -1,0 +1,367 @@
+% =====================================================================
+% Theory section draft: the teacher as a (contextual, non-stationary) bandit
+% Requires in the preamble:
+\documentclass{article}
+\usepackage{amsmath,amssymb,amsthm,booktabs,graphicx}
+ \usepackage[round]{natbib}
+ \newtheorem{proposition}{Proposition}
+ \newtheorem{theorem}{Theorem}
+\theoremstyle{definition}\newtheorem{definition}{Definition}
+\theoremstyle{remark}\newtheorem{remark}{Remark}
+% Bibliography: references.bib
+% Numbers marked [SIM] come from the fake-student simulator; replace or
+% complement them with PPO numbers when available.
+% =====================================================================
+\begin{document}
+\section{The teacher as a bandit: formulation and theory}
+\label{sec:theory}
+
+\subsection{From multi-armed to contextual bandits}
+\label{sec:bandit-background}
+
+In a $K$-armed stochastic bandit, a learner picks an arm $A_t\in[K]$ in each round
+$t=1,\dots,T$ and observes only the reward $X_t$ of that arm, drawn from a fixed
+distribution with mean $\mu_{A_t}$. Performance is measured by the (pseudo-)regret
+$R_T = T\max_a\mu_a - \mathbb{E}\sum_t \mu_{A_t}$. The principle of \emph{optimism in
+the face of uncertainty} plays the arm with the largest upper confidence bounxd on its
+mean. UCB achieves $R_T=O(\sqrt{KT\log T})$, which is minimax-optimal up to the
+logarithm \citep[chs.~7, 15]{lattimore2020bandit}. In the \emph{adversarial} bandit,
+rewards $x_t\in[0,1]^K$ are arbitrary and regret is measured against the best
+\emph{fixed} arm in hindsight. EXP3, which runs exponential weights on
+importance-weighted reward estimates, guarantees
+$\mathbb{E}R_T\le 2\sqrt{e-1}\sqrt{TK\ln K}$ against an oblivious adversary
+\citep{auer2002nonstochastic}.
+
+A \emph{contextual bandit} adds side information: in each round the environment
+reveals a context $x_t$ before the learner acts, and the expected reward
+$f^*(x_t,a)$ depends on both. The comparator becomes the best \emph{policy}
+$x\mapsto a$, which in the realisable case is $\pi^*(x)=\arg\max_a f^*(x,a)$:
+\begin{equation}
+  R_T^{\mathrm{ctx}} = \sum_{t=1}^T \Bigl(\max_a f^*(x_t,a) - f^*(x_t,A_t)\Bigr).
+  \label{eq:ctx-regret}
+\end{equation}
+A contextual bandit is thus an MDP in which the learner's action has no modelled
+influence on the next state; every round is a one-step decision problem.
+
+\paragraph{Linear contextual bandits.}
+Assume a known feature map $\phi:\mathcal{X}\times[K]\to\mathbb{R}^d$ and
+\begin{equation}
+  r_t = \langle\theta^*,\phi(x_t,A_t)\rangle + \eta_t ,
+  \label{eq:linear-model}
+\end{equation}
+with $\eta_t$ conditionally $\sigma$-sub-Gaussian, $\|\theta^*\|_2\le S$ and
+$\|\phi\|_2\le L$. Ridge regression gives $\hat\theta_t=V_t^{-1}b_t$ with
+$V_t=\lambda I+\sum_{s\le t}\phi_s\phi_s^\top$ and $b_t=\sum_{s\le t}r_s\phi_s$.
+\citet{abbasi2011improved} prove a self-normalised martingale bound: with
+probability at least $1-\delta$, for all $t$ simultaneously,
+$\|\hat\theta_t-\theta^*\|_{V_t}\le\beta_t(\delta)
+ =\sqrt\lambda S+\sigma\sqrt{2\log(1/\delta)+d\log(1+tL^2/(\lambda d))}$.
+This holds although the $\phi_s$ are chosen adaptively. Maximising
+$\langle\theta,\phi\rangle$ over this ellipsoid gives the optimistic index
+\begin{equation}
+  \mathrm{UCB}_t(a) = \langle\hat\theta_{t-1},\phi(x_t,a)\rangle
+   + \beta_{t-1}\,\|\phi(x_t,a)\|_{V_{t-1}^{-1}} ,
+  \label{eq:linucb}
+\end{equation}
+which is LinUCB \citep{li2010contextual} / OFUL \citep{abbasi2011improved}.
+
+\begin{theorem}[OFUL; \citealp{abbasi2011improved}, Thm.~3]
+\label{thm:oful}
+Under realisability~\eqref{eq:linear-model} with a \emph{fixed} $\theta^*$,
+sub-Gaussian noise and bounded parameters, with probability at least $1-\delta$,
+\[
+  R_T^{\mathrm{ctx}} \le 2\beta_T(\delta)\sqrt{2Td\log\!\bigl(1+TL^2/(\lambda d)\bigr)}
+  = \tilde O\!\left(d\sqrt T\right).
+\]
+\end{theorem}
+\noindent\emph{Proof idea.} Optimism bounds the instantaneous regret by
+$2\beta_{t-1}\|\phi_t\|_{V_{t-1}^{-1}}$. Cauchy--Schwarz over $t$ and the
+\emph{elliptical potential lemma},
+$\sum_t\min(1,\|\phi_t\|^2_{V_{t-1}^{-1}})\le 2d\log(1+TL^2/(\lambda d))$, finish the
+proof \citep[ch.~19]{lattimore2020bandit}. The rate is tight for large action sets
+\citep{dani2008stochastic}. With $K$ arms, $\tilde O(\sqrt{dT\log K})$ is achievable
+\citep{chu2011contextual}. Note that \citet{li2010contextual} introduced LinUCB but
+did not prove a regret bound for it; the bound above is for OFUL. \hfill$\square$
+
+The assumptions to keep in mind are (A1) realisability, (A2) stationarity of
+$\theta^*$, (A3) sub-Gaussian noise and (A4) bounded parameters. Equally important
+is what is \emph{not} assumed: the context sequence may be arbitrary, adversarial,
+and even influenced by the learner's past actions.
+
+\subsection{Formalising the teacher}
+\label{sec:formalisation}
+
+Round $t$ is one PPO update. The teacher's \textbf{actions} are the $K=9$ maze types,
+$A_t = 3\,i_{\mathrm{size}}+i_{\mathrm{path}}$. The \textbf{context} is
+$x_t\in[0,1]^9$, the per-arm exponential moving average (EMA, rate $\beta$) of
+training success, periodically refreshed by evaluation. The \textbf{reward} is
+learning progress,
+\begin{equation}
+  r_t = \bar s_t - x_t(A_t),
+  \label{eq:lp}
+\end{equation}
+where $\bar s_t$ is the mean success of the batch, which is collected before the
+gradient step. After the batch, $x_{t+1}(A_t)=(1-\beta)x_t(A_t)+\beta\bar s_t$.
+We use two feature maps. The \emph{disjoint} map
+$\phi(x,a)=e_a\otimes[x;1]$ has $d=90$ and fits one linear model per arm
+\citep{li2010contextual}. The \emph{shared} map
+$\phi(x,a)=[1,x_a,x_a(1-x_a),\mathrm{ready}_a,i_{\mathrm{size}}/2,i_{\mathrm{path}}/2]$
+has $d=6$, where $\mathrm{ready}_a$ is the smallest success rate among the arm's
+easier neighbours. The term $x_a(1-x_a)$ encodes the fact that, for a logistic
+learning curve, expected progress peaks at 50\% success.
+
+\paragraph{The true problem is a POMDP.}
+Let $\psi_t$ denote the student's parameters. The teacher's choice drives the
+student's dynamics, $\psi_{t+1}=\mathrm{PPO}(\psi_t,A_t,\xi_t)$, and the context is a
+noisy, lagged observation of $\psi_t$. The teacher therefore faces a POMDP with
+hidden state $(\psi_t,x_t)$, as \citet{matiisen2020teacher} also note. Its real
+objective is terminal: success on held-out hard mazes after $T$ updates. The
+bandit treatment drops the dependence of future states on the current action and
+optimises a one-step proxy~\eqref{eq:lp}.
+
+\subsection{How the curriculum setting violates the bandit assumptions}
+\label{sec:violations}
+
+\paragraph{(V1) Rewards are non-stationary, and learning progress is self-extinguishing.}
+The expected reward $\mu_t(a)=\mathbb{E}[r_t\mid A_t=a,\psi_t,x_t]$ changes because
+the student changes. For learning progress this is structural, not incidental:
+
+\begin{proposition}[LP telescopes]
+\label{prop:telescoping}
+With the per-batch EMA update and reward~\eqref{eq:lp},
+$r_t = \bigl(x^{-}_{t+1}(A_t)-x_t(A_t)\bigr)/\beta$, where $x^{-}_{t+1}$ is the EMA
+just after the batch and before any evaluation refresh. Hence, for every arm $a$,
+\[
+  \sum_{t\le T:\,A_t=a} r_t \;=\; \frac{1}{\beta}\,\Delta^{\mathrm{train}}_a ,
+\]
+where $\Delta^{\mathrm{train}}_a$ is the total change of $x(a)$ caused by training
+batches. Without evaluation refreshes, $\Delta^{\mathrm{train}}_a = x_{T+1}(a)-x_1(a)\le 1$.
+\end{proposition}
+\begin{proof}
+$x^{-}_{t+1}(a)-x_t(a)=\beta(\bar s_t-x_t(a))=\beta r_t$; sum over the rounds in which
+$a$ is played.
+\end{proof}
+
+Two consequences follow. First, the total reward any teacher can collect is about
+$\frac1\beta\sum_a\Delta_a^{\mathrm{train}}\le K/\beta$, i.e.\ the total gain in
+tracked competence. Maximising cumulative LP is therefore a sensible surrogate for
+``make the student improve as much as possible'', but it is a planning objective,
+not a bandit one. Second, a teacher that commits to one arm earns at most about
+$1/\beta$ in total. The expected reward of every arm decays to zero once it is
+learned (or stays at zero while it is not yet learnable), so the identity of the
+best arm \emph{must} change over time. [SIM] With $\beta=0.1$ the bound is
+$K/\beta=90$. The measured cumulative LP rewards were 24.7 (Uniform), 32.4 (EXP3.S),
+69.8 (D-LinUCB, shared) and 71.5 (hand-coded curriculum), ordered almost exactly
+like curriculum quality.
+
+\paragraph{(V2) Actions change future contexts, so the bandit is a myopic approximation.}
+Because Theorem~\ref{thm:oful} allows adaptively generated contexts, the feedback
+loop $A_t\to\psi_{t+1}\to x_{t+1}$ does not by itself invalidate the bound, provided
+(A1)--(A2) hold. What it changes is the \emph{meaning} of the guarantee. The
+comparator in~\eqref{eq:ctx-regret} is the greedy policy evaluated on the contexts
+\emph{our} teacher induced; it ignores that a different choice now would have led
+to different (better or worse) contexts later. In adversarial terms, EXP3 bounds
+\emph{external} regret against the realised reward sequence, not \emph{policy
+regret}, i.e.\ the counterfactual of having followed the comparator from the
+start. \citet{arora2012online} show that no algorithm can guarantee sublinear
+policy regret against adaptive adversaries with unbounded memory. A student, whose
+parameters summarise its entire training history, is such an adversary. The
+reward-ablation experiment shows the danger concretely. With raw success as the
+reward, LinUCB quickly learns to pick the arm with the highest success, so it has
+low regret with respect to its own objective, but it never trains the hard arms:
+[SIM] the student reaches 50\% on arm~8 in 0 of 20 runs. Learning progress works
+better as a myopic reward because it is a crude estimate of the \emph{value} of
+training on an arm, as argued informally by
+\citet{graves2017automated,matiisen2020teacher,portelas2019teacher}.
+
+\paragraph{(V3) Static regret is the wrong comparator.}
+By Proposition~\ref{prop:telescoping}, the best fixed arm is a weak benchmark: a
+good curriculum must sweep from easy to hard arms
+(Fig.~\ref{fig:heatmaps}). The appropriate notion is \emph{dynamic regret},
+\begin{equation}
+  R_T^{\mathrm{dyn}} = \sum_{t=1}^T \Bigl(\max_a\mu_t(a)-\mu_t(A_t)\Bigr),
+  \label{eq:dyn-regret}
+\end{equation}
+which compares against the best arm \emph{at each round}. It is still myopic in the
+sense of (V2).
+
+\paragraph{(V1') Realisability is approximate.}
+$\mathbb{E}[r\mid x,a]$ depends on the hidden $\psi_t$, not only on $x_t$, so no fixed
+$\theta^*$ is exact. Misspecification by $\varepsilon$ in sup-norm adds a term of
+order $\varepsilon\sqrt d\,T$ to the regret of linear bandit algorithms, and this is
+unavoidable in general \citep{lattimore2020learning}.
+
+\subsection{Non-stationary bandits and what they guarantee}
+\label{sec:nonstationary}
+
+Drift must be quantified for any guarantee to be possible. Three measures are
+standard:
+\begin{align*}
+  \Gamma_T &= 1+\textstyle\sum_{t<T}\mathbb{1}\{\mu_{t+1}\neq\mu_t\}
+    &&\text{(number of change points)}\\
+  V_T &= \textstyle\sum_{t<T}\max_a|\mu_{t+1}(a)-\mu_t(a)|
+    &&\text{(variation budget)}\\
+  B_T &= \textstyle\sum_{t<T}\|\theta_{t+1}-\theta_t\|_2
+    &&\text{(parameter path length)}
+\end{align*}
+
+\paragraph{Piecewise-stationary arms: discounted and sliding-window UCB.}
+\citet{garivier2011upper} replace empirical means by discounted means (weights
+$\gamma^{t-s}$) or sliding-window means (last $\tau$ rounds). When $\gamma$ or
+$\tau$ is tuned with knowledge of $\Gamma_T$, the dynamic regret is
+$\tilde O(\sqrt{\Gamma_T T})$. They also prove a lower bound showing that the
+$\sqrt T$ dependence cannot be improved.
+
+\paragraph{Slowly drifting arms: the variation budget.}
+\citet{besbes2014stochastic} show that the minimax dynamic regret over all reward
+sequences with variation at most $V_T$ is of order $(KV_T)^{1/3}T^{2/3}$ up to
+logarithmic factors. Restarting EXP3 at intervals tuned to $V_T$ attains this rate.
+Learning is possible exactly when $V_T=o(T)$, and the price of drift is the slower
+$T^{2/3}$ rate.
+
+\paragraph{Adversarial view: EXP3 and EXP3.S.}
+EXP3's guarantee needs no stochastic assumption, but it is against the best
+\emph{fixed} arm and so is weak under (V3). EXP3.S \citep{auer2002nonstochastic}
+adds a fixed-share step and bounds regret against any arm sequence with at most $S$
+switches by $O(\sqrt{KTS\log(KT)})$. This is the guarantee
+\citet{graves2017automated} rely on for curriculum learning.
+
+\paragraph{Non-stationary linear bandits: D-LinUCB.}
+D-LinUCB \citep{russac2019weighted} replaces the ridge estimate with a discounted one:
+\[
+  V_t=\sum_{s\le t}\gamma^{t-s}\phi_s\phi_s^\top+\lambda I,\quad
+  \tilde V_t=\sum_{s\le t}\gamma^{2(t-s)}\phi_s\phi_s^\top+\lambda I,\quad
+  \hat\theta_t=V_t^{-1}\sum_{s\le t}\gamma^{t-s}r_s\phi_s ,
+\]
+and uses the exploration bonus $\beta_t\|\phi\|_{V_t^{-1}\tilde V_tV_t^{-1}}$, which
+accounts for the variance of the discounted noise. Setting $\gamma=1$ recovers
+OFUL. The effective memory is $1/(1-\gamma)$ rounds. A smaller $\gamma$ reduces the
+\emph{bias} from stale data, which is proportional to the drift inside the window,
+but increases the \emph{variance}, since only about $1/(1-\gamma)$ observations
+inform a $d$-dimensional estimate. \citet{russac2019weighted} claimed dynamic regret
+$\tilde O(d^{2/3}B_T^{1/3}T^{2/3})$ with $\gamma$ tuned using $B_T$. However,
+\citet{zhao2021nonstationary} identified a technical gap in this analysis, shared
+by the sliding-window and restart analyses of the same period. After the fix, the
+guarantee is $\tilde O(d^{7/8}B_T^{1/4}T^{3/4})$, and \citet{wang2023revisiting}
+improve the analysis of the weighted estimator to $\tilde O(d^{3/4}B_T^{1/4}T^{3/4})$.
+All of these require $B_T$ to be known in order to tune $\gamma$; we treat $\gamma$
+as a hyperparameter.
+
+\paragraph{What the bounds say about our setting.}
+Plugging in our numbers shows the bounds are \emph{not} informative in absolute
+terms. [SIM] With $T=2500$ PPO updates, the expected LP rewards lie in about
+$[-0.08,0.17]$, so even a trivial teacher has dynamic regret below
+$0.25\,T\approx 625$. Meanwhile $d\sqrt T=4500$ for the disjoint map, and
+$(KV_T)^{1/3}T^{2/3}\approx 1030$ for the measured $V_T\approx 20$. We therefore use
+the theory \emph{qualitatively}. It predicts:
+(i) EXP3 should not beat uniform, because its comparator is a fixed arm;
+(ii) switching-aware or discounted methods should do better;
+(iii) contextual methods should benefit from small $d$, and the disjoint map
+($d=90$, effective memory $\ll d$ for $\gamma=0.95$) should behave almost like a
+non-contextual method; and
+(iv) discounting helps only to the extent that the \emph{contextual} drift $B_T$,
+not the arm-mean drift $V_T$, is large.
+
+\subsection{Connecting theory and experiments}
+\label{sec:theory-results}
+
+\begin{table}[t]
+\centering
+\caption{[SIM] Updates until the student reaches 50\% success on the hardest arm
+(15$\times$15, long paths). Median and inter-quartile range over 20 seeds,
+$T=2500$, LP reward. Hyperparameters were chosen on separate seeds. Add the PPO
+results in a second column group.}
+\label{tab:results}
+\begin{tabular}{lrr}
+\toprule
+Teacher & median & IQR \\
+\midrule
+Uniform & 1870 & [1818, 1929] \\
+EXP3 (theory $\gamma$) & 1926 & [1702, 2500$^{\dagger}$] \\
+EXP3.S & 1656 & [1602, 1720] \\
+D-LinUCB, disjoint ($d=90$, $\gamma=0.95$) & 1596 & [1551, 1687] \\
+LinUCB, shared ($d=6$, $\gamma=1$) & 1094 & [1073, 1121] \\
+D-LinUCB, shared ($d=6$, $\gamma=0.99$) & 1133 & [1059, 1183] \\
+\midrule
+Hand-coded threshold curriculum & 666 & [660, 675] \\
+\bottomrule
+\multicolumn{3}{l}{\footnotesize $^{\dagger}$35\% of EXP3 runs never reach the threshold.}
+\end{tabular}
+\end{table}
+
+\paragraph{Measured drift (Fig.~\ref{fig:drift}).}
+[SIM] The arm means move a lot. The cumulative variation reaches $V_T\approx 14$--$20$
+depending on the teacher, and the (smoothed) best arm changes about 50--60 times
+in 2500 rounds. A stationary per-arm model explains essentially none of the
+variance of $\mu_t(a)$ ($R^2=0.00$), and refitting it every 250 rounds explains
+only 27\%. The non-stationarity is real and fast relative to $T$.
+
+\paragraph{Context absorbs part of the drift.}
+[SIM] A single \emph{fixed} linear map of the shared features explains $R^2=0.27$ of
+$\mu_t(a)$ over the whole run, and the disjoint map explains 0.42. Refitting every
+250 rounds raises these to 0.46 and 0.86. The contextual problem is therefore
+\emph{less} non-stationary than the multi-armed one: much of the change in
+$\mu_t(a)$ is explained by the change in $x_t$. The remainder is drift in $\theta$
+and misspecification (V1'). This is the formal sense in which a contextual teacher
+can help: it does not have to re-learn each arm's value from scratch whenever the
+student changes.
+
+\paragraph{Who wins, and why.}
+The results follow predictions (i)--(iv).
+EXP3 is no better than uniform (Table~\ref{tab:results}). Its guarantee is against
+a fixed arm, which by Proposition~\ref{prop:telescoping} earns very little, and with
+rewards of order $10^{-2}$ its weights barely move.
+EXP3.S beats uniform (95\% bootstrap CI of the difference in mean time: $[-293,-168]$
+updates), as expected from its switching comparator.
+The disjoint D-LinUCB ($d=90$) is only as good as EXP3.S. Its effective memory of
+about 20 rounds is far below $d$, so its estimates are dominated by regularisation.
+The shared map ($d=6$) cuts the time to master the hardest arm by about 40\%
+relative to uniform, and its arm-choice heatmap shows an easy-to-hard sweep
+(Fig.~\ref{fig:heatmaps}).
+Discounting ($\gamma=0.99$) and no discounting ($\gamma=1$) are statistically
+indistinguishable with the shared map. Given that the fixed-$\theta$ fit already
+captures much of the structure, the bias removed by discounting is roughly offset
+by the variance it adds, which is the trade-off the D-LinUCB analysis formalises.
+Finally, the reward ablation (Fig.~\ref{fig:ablation}) confirms (V2): raw success
+leads to a degenerate curriculum, while absolute LP is slightly better than signed
+LP. Part of absolute LP's advantage may come from rewarding noisy arms (those near
+50\% success with few episodes per batch), which are often the frontier.
+
+\paragraph{The gap to a hand-coded curriculum.}
+A threshold rule that encodes the difficulty ordering reaches the target about
+$1.6\times$ faster than the best bandit teacher. Bandit teachers pay for
+exploration and for having to \emph{discover} the ordering. Their advantage is
+generality, not sample efficiency on a problem whose structure is known.
+
+\paragraph{Caveats.}
+The simulator was written by us. Its logistic learning curves make
+$x_a(1-x_a)$ a well-chosen feature, so the shared-feature results are an upper
+bound on what to expect from PPO. The PPO experiments are the real test of
+whether the contextual structure survives.
+
+% --- figures (paths relative to the report) ---------------------------------
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig2_arm_heatmaps.png}
+  \caption{Fraction of PPO updates spent on each maze type, in bins of 50 updates
+  (one seed). The dotted line marks when the hardest arm first reaches 50\% success.}
+  \label{fig:heatmaps}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_drift.png}
+  \caption{Non-stationarity of the teacher's reward. (a) True expected LP of each
+  arm over time. (b) Cumulative variation budget $V_t$ \citep{besbes2014stochastic}.
+  (c) Variance of $\mu_t(a)$ explained by one fixed linear map of the features
+  (blue) versus maps refit every 250 updates (orange).}
+  \label{fig:drift}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.75\linewidth]{figures/fig4_reward_ablation.png}
+  \caption{Reward ablation: learning progress, absolute learning progress and raw success.}
+  \label{fig:ablation}
+\end{figure}
+\end{document}

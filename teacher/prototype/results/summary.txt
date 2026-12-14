@@ -1,0 +1,28 @@
+T=2500, seeds=20, reward=LP unless stated
+
+Uniform                      t(p8>=0.5) median   1870  IQR [ 1818, 1929]  censored   0%   mean p(arms 6-8) 0.541
+EXP3                         t(p8>=0.5) median   1926  IQR [ 1702, 2500]  censored  35%   mean p(arms 6-8) 0.516
+EXP3.S                       t(p8>=0.5) median   1656  IQR [ 1602, 1720]  censored   0%   mean p(arms 6-8) 0.589
+D-LinUCB (disjoint, D=90)    t(p8>=0.5) median   1596  IQR [ 1551, 1687]  censored   0%   mean p(arms 6-8) 0.584
+LinUCB (shared, D=6)         t(p8>=0.5) median   1094  IQR [ 1073, 1121]  censored   0%   mean p(arms 6-8) 0.689
+D-LinUCB (shared, D=6)       t(p8>=0.5) median   1133  IQR [ 1059, 1183]  censored   0%   mean p(arms 6-8) 0.676
+Threshold (hand-coded)       t(p8>=0.5) median    666  IQR [  660,  675]  censored   0%   mean p(arms 6-8) 0.778
+
+Difference in mean time-to-threshold vs Uniform (95% bootstrap CI):
+  EXP3                         [     -6,     336]
+  EXP3.S                       [   -293,    -168]
+  D-LinUCB (disjoint, D=90)    [   -326,    -154]
+  LinUCB (shared, D=6)         [   -833,    -736]
+  D-LinUCB (shared, D=6)       [   -803,    -640]
+  Threshold (hand-coded)       [  -1259,   -1164]
+
+Reward ablation:
+EXP3.S [lp]                  t(p8>=0.5) median   1656  IQR [ 1602, 1720]  censored   0%   mean p(arms 6-8) 0.589
+EXP3.S [alp]                 t(p8>=0.5) median   1514  IQR [ 1443, 1568]  censored   0%   mean p(arms 6-8) 0.620
+EXP3.S [success]             t(p8>=0.5) median   2386  IQR [ 2317, 2424]  censored  15%   mean p(arms 6-8) 0.450
+LinUCB (shared, D=6) [lp]    t(p8>=0.5) median   1094  IQR [ 1073, 1121]  censored   0%   mean p(arms 6-8) 0.689
+LinUCB (shared, D=6) [alp]   t(p8>=0.5) median   1060  IQR [ 1042, 1079]  censored   0%   mean p(arms 6-8) 0.702
+LinUCB (shared, D=6) [success] t(p8>=0.5) median   2500  IQR [ 2500, 2500]  censored 100%   mean p(arms 6-8) 0.214
+D-LinUCB (shared, D=6) [lp]  t(p8>=0.5) median   1133  IQR [ 1059, 1183]  censored   0%   mean p(arms 6-8) 0.676
+D-LinUCB (shared, D=6) [alp] t(p8>=0.5) median   1020  IQR [ 1012, 1042]  censored   0%   mean p(arms 6-8) 0.743
+D-LinUCB (shared, D=6) [success] t(p8>=0.5) median   2500  IQR [ 2500, 2500]  censored 100%   mean p(arms 6-8) 0.132
